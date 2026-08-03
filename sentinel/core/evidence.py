@@ -26,6 +26,69 @@ from .validator import detect_exploit_action, HardStop, _block_and_log_chokepoin
 _policy_gate_ctx: ContextVar = ContextVar('sentinel_policy_gate', default=None)
 
 
+# ── HTTP method boundary ──────────────────────────────────────────────────────
+#
+# Central, agent-independent gate on which HTTP methods may leave Sentinel.
+# Enforced at BOTH request chokepoints (safe_request and probe_with_evidence),
+# BEFORE any network I/O, and independently of the action label an agent
+# declares to validate_action (e.g. "http_probe"). An agent cannot widen this
+# by relabelling its action — the gate only inspects the concrete HTTP method.
+#
+#   GET / HEAD / OPTIONS : always allowed — non-state-changing reconnaissance.
+#   PUT / PATCH / DELETE : always blocked — fail closed (HardStop). No capability
+#                          and no action label can ever unlock these.
+#   POST                 : blocked UNLESS the caller passes an explicit,
+#                          narrowly-named capability from POST_CAPABILITIES.
+#   anything else        : blocked.
+
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+# The only capabilities permitted to issue a POST, each tied to one specific
+# non-destructive workflow. POST is used solely for read-only GraphQL
+# introspection and for login / auth-bypass behaviour probes — never to create,
+# modify, or delete server-side state. A capability can ONLY unlock POST.
+POST_CAPABILITIES = frozenset({
+    "graphql_introspection",   # api_agent: read-only GraphQL introspection query
+    "auth_login_probe",        # injection_agent / probe_agent: non-destructive login & auth-bypass probes
+})
+
+
+def _log_blocked_method(method: str, url: str, capability: Optional[str]) -> None:
+    """Audit a blocked method without exposing credentials, headers, or request bodies."""
+    from urllib.parse import urlparse
+    host = urlparse(url).hostname or "?"
+    print(f"[BOUNDARY] Blocked {method} request to host={host} "
+          f"(capability={capability!r}) — state-changing methods are not permitted.")
+
+
+def enforce_method_boundary(method: str, url: str,
+                            capability: Optional[str] = None) -> str:
+    """
+    Fail-closed HTTP method gate. Returns the normalized (upper-case) method on
+    success; raises HardStop on a blocked method. Must run before any network
+    call. This is the single authority on which methods may leave Sentinel — it
+    does not consult the agent's declared action label.
+    """
+    normalized = (method or "").strip().upper()
+    if normalized in SAFE_METHODS:
+        return normalized
+    if normalized == "POST":
+        if capability in POST_CAPABILITIES:
+            return normalized
+        _log_blocked_method(normalized, url, capability)
+        raise HardStop(
+            f"POST blocked at request boundary: capability {capability!r} is not an "
+            f"approved POST capability. POST requires an explicit POST_CAPABILITIES "
+            f"entry; no capability can unlock PUT/PATCH/DELETE."
+        )
+    _log_blocked_method(normalized, url, capability)
+    raise HardStop(
+        f"HTTP method {normalized!r} is blocked at the request boundary. Sentinel "
+        f"may only issue GET/HEAD/OPTIONS (and capability-gated POST); "
+        f"state-changing methods (PUT/PATCH/DELETE) are never sent."
+    )
+
+
 @dataclass
 class RequestArtifact:
     method:    str
@@ -166,11 +229,17 @@ def probe_with_evidence(url: str, method: str = "GET",
                         body: Optional[dict] = None,
                         auth_sent: bool = False,
                         timeout: int = 10,
-                        policy_gate=None) -> tuple[Optional[_requests.Response], EvidenceArtifact]:
+                        policy_gate=None,
+                        capability: Optional[str] = None) -> tuple[Optional[_requests.Response], EvidenceArtifact]:
     """
     Execute a probe and capture full evidence artifact.
     Returns (response, artifact) — artifact always populated even on failure.
     """
+    # Central method boundary FIRST — fail closed before any network I/O.
+    # Same gate as safe_request: PUT/PATCH/DELETE blocked unconditionally, POST
+    # only with an approved capability. Raises HardStop on a blocked method.
+    method = enforce_method_boundary(method, url, capability)
+
     from requests.packages.urllib3.exceptions import InsecureRequestWarning
     _requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 
@@ -485,7 +554,8 @@ class FailedResponse:
 
 
 def safe_request(method: str, url: str, headers: Optional[dict] = None,
-                 timeout: int = 10, policy_gate=None, **kwargs) -> "_requests.Response | FailedResponse":
+                 timeout: int = 10, policy_gate=None,
+                 capability: Optional[str] = None, **kwargs) -> "_requests.Response | FailedResponse":
     """
     Safe HTTP request wrapper for agents.
 
@@ -513,6 +583,11 @@ def safe_request(method: str, url: str, headers: Optional[dict] = None,
             # handle failure — resp.failure_class and resp.failure_reason available
             continue
     """
+    # Central method boundary FIRST — fail closed before any network I/O, TLS, or
+    # payload inspection. Blocks PUT/PATCH/DELETE unconditionally and POST unless
+    # an approved capability is supplied. Raises HardStop on a blocked method.
+    method = enforce_method_boundary(method, url, capability)
+
     from urllib.parse import urlparse
     from requests.packages.urllib3.exceptions import InsecureRequestWarning
 
@@ -559,7 +634,7 @@ def safe_request(method: str, url: str, headers: Optional[dict] = None,
 
     try:
         return _requests.request(
-            method.upper(), url,
+            method, url,   # already normalized + validated by enforce_method_boundary
             headers=base_headers,
             timeout=timeout,
             verify=verify,

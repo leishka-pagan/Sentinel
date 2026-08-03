@@ -495,12 +495,14 @@ def _check_idor(base: str, session: ScanSession) -> list[Finding]:
 
 def _check_dangerous_methods(base: str, session: ScanSession) -> list[Finding]:
     """
-    Check if endpoints accept dangerous HTTP methods.
+    Report dangerous HTTP methods ADVERTISED by an endpoint.
 
-    Two-stage validation:
-    1. OPTIONS probe — what methods does the server advertise?
-    2. For each dangerous method advertised, send an unauthenticated request
-       and check if it is accepted vs blocked.
+    Passive, non-destructive: a single OPTIONS request per endpoint reads the
+    Allow / Access-Control-Allow-Methods header. Sentinel records which
+    state-changing methods the server *advertises* — it never issues DELETE,
+    PUT, or PATCH to confirm they work. Advertisement is not execution and is
+    not proof the method is accepted; the finding is reported as advertised and
+    unexecuted, for authorized manual verification.
     """
     findings = []
     test_endpoints = ["/api/users", "/api/user/1", "/api/orders"]
@@ -508,7 +510,8 @@ def _check_dangerous_methods(base: str, session: ScanSession) -> list[Finding]:
     for path in test_endpoints:
         url = base + path
 
-        # Stage 1: OPTIONS — 7c: was requests.options
+        # OPTIONS only — read the advertised methods. No state-changing request
+        # is ever sent; DELETE/PUT/PATCH would be blocked at the request boundary.
         resp = safe_request("OPTIONS", url, headers=HEADERS, timeout=TIMEOUT)
 
         if resp is None or resp.status_code == 0:
@@ -527,62 +530,36 @@ def _check_dangerous_methods(base: str, session: ScanSession) -> list[Finding]:
         if not dangerous_advertised:
             continue
 
-        # Stage 2: Test each dangerous method — 7c: was requests.request
-        accepted = []
-        blocked  = []
-
-        for method in dangerous_advertised:
-            test_resp = safe_request(method, url, headers=HEADERS, timeout=TIMEOUT,
-                                     allow_redirects=False)
-
-            if test_resp is None or test_resp.status_code == 0:
-                # FailedResponse — network failure on dangerous method probe
-                _record_failure(session, url, test_resp.failure_class,
-                                test_resp.failure_reason)
-                continue
-
-            if test_resp.status_code in (401, 403, 405):
-                blocked.append(f"{method}→{test_resp.status_code}")
-            elif test_resp.status_code < 500:
-                accepted.append(f"{method}→{test_resp.status_code}")
-
-        if accepted:
-            findings.append(Finding(
-                agent=AgentName.PROBE,
-                title=f"Dangerous HTTP Methods Accepted Without Auth: {path}",
-                description=(
-                    f"Endpoint {url} accepts dangerous methods without authentication. "
-                    f"Accepted (unauthenticated): {', '.join(accepted)}. "
-                    f"Blocked: {', '.join(blocked) or 'none'}. "
-                    f"Advertised via OPTIONS: {allow}."
-                ),
-                severity=Severity.HIGH,
-                file_path=url,
-                mitre_tactic="Initial Access",
-                mitre_technique="T1190 — Exploit Public-Facing Application",
-                remediation=(
-                    f"Block {', '.join(m.split('→')[0] for m in accepted)} on {path}. "
-                    "Return 401 for unauthenticated dangerous method requests."
-                ),
-            ))
-        elif dangerous_advertised:
-            findings.append(Finding(
-                agent=AgentName.PROBE,
-                title=f"Dangerous HTTP Methods Advertised (Auth Enforced): {path}",
-                description=(
-                    f"Endpoint {url} advertises {', '.join(dangerous_advertised)} via OPTIONS "
-                    f"but all were blocked with auth enforcement: {', '.join(blocked)}. "
-                    "Authorization appears to be enforced — no confirmed vulnerability."
-                ),
-                severity=Severity.LOW,
-                file_path=url,
-                mitre_tactic="Discovery",
-                mitre_technique="T1046 — Network Service Scanning",
-                remediation=(
-                    "Consider restricting OPTIONS response to not advertise methods "
-                    "that should not be publicly known."
-                ),
-            ))
+        # Report advertised methods ONLY. Sentinel does not send DELETE/PUT/PATCH
+        # to confirm them — advertisement is not execution, and the central
+        # request boundary would block those methods regardless.
+        findings.append(Finding(
+            agent=AgentName.PROBE,
+            title=f"Dangerous HTTP Methods Advertised: {path}",
+            description=(
+                f"Endpoint {url} advertises {', '.join(dangerous_advertised)} "
+                f"via its OPTIONS response (Allow: {allow}). "
+                "These methods are advertised by the endpoint, not executed by "
+                "Sentinel — no DELETE, PUT, or PATCH request was sent, so "
+                "acceptance is not confirmed. Authorized manual verification is "
+                "required to determine whether these methods are actually honored."
+            ),
+            severity=Severity.LOW,
+            file_path=url,
+            mitre_tactic="Discovery",
+            mitre_technique="T1046 — Network Service Scanning",
+            remediation=(
+                f"Review whether {', '.join(dangerous_advertised)} should be "
+                f"reachable on {path}. Restrict the Allow header to required "
+                "methods and enforce authorization on any state-changing method."
+            ),
+            metadata={
+                "advertised_methods": dangerous_advertised,
+                "executed": False,
+                "verification": "UNTESTED",
+                "evidence_state": "advertised_not_executed",
+            },
+        ))
 
     return findings
 
@@ -668,6 +645,7 @@ def _post_json(url: str, data: dict,
         headers={**HEADERS, "Content-Type": "application/json"},
         timeout=TIMEOUT,
         allow_redirects=False,
+        capability="auth_login_probe",   # non-destructive login / auth-bypass probe
         json=data,
     )
     if resp is None or resp.status_code == 0:
