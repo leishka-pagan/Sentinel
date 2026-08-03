@@ -9,7 +9,6 @@ when logged in — things passive/unauthenticated scanning completely misses.
 Finds:
   - IDOR with real user context (access another user's basket/orders/profile)
   - Broken function-level authorization (user accessing admin functions)
-  - Mass assignment (set isAdmin=true, change other users' data)
   - JWT algorithm confusion (try sending modified token)
   - Sensitive data in authenticated responses (passwords in profile, etc.)
   - Privilege escalation via parameter manipulation
@@ -73,7 +72,6 @@ def run_auth_scan_agent(session: ScanSession, target_url: str,
     findings.extend(_check_idor_authenticated(base, auth, session))
     findings.extend(_check_privilege_escalation(base, auth, session))
     findings.extend(_check_sensitive_data_exposure(base, auth, session))
-    findings.extend(_check_mass_assignment(base, auth, session))
     findings.extend(_check_admin_function_access(base, auth, session))
 
     print(f"[AUTH_SCAN] {len(findings)} authenticated findings")
@@ -253,86 +251,6 @@ def _check_sensitive_data_exposure(base: str, auth: AuthContext,
                 ))
         except (json.JSONDecodeError, ValueError):
             pass
-
-    return findings
-
-
-def _check_mass_assignment(base: str, auth: AuthContext,
-                            session: ScanSession) -> list[Finding]:
-    """
-    Test for mass assignment vulnerabilities.
-    Tries to set privileged fields that shouldn't be user-settable.
-    OBSERVATION ONLY — checks if server accepts the field, doesn't verify effect.
-    """
-    findings = []
-
-    # Test profile update endpoint
-    profile_endpoints = [
-        "/api/users/1",
-        "/rest/user/changeProfile",
-        "/api/user/changeProfile",
-    ]
-
-    # Privileged fields we try to set (observation only)
-    for endpoint in profile_endpoints:
-        url = base + endpoint
-        try:
-            # 7c: auth._session.put bypassed the request contract entirely.
-            # Wrapped here to enforce exception handling and failure recording.
-            # Full AuthContext harmonisation is a separate pass (auth_scan 7c part 2).
-            try:
-                resp = auth._session.put(
-                    url,
-                    json={"role": "admin", "isAdmin": True},
-                    timeout=TIMEOUT,
-                    verify=False,
-                )
-            except requests.RequestException as _put_exc:
-                _fc = classify_failure(str(_put_exc))
-                print(f"[WARN] [auth_scan_agent] PUT failed: {url} — {_fc}: {_put_exc}",
-                      file=sys.stderr)
-                intel = getattr(session, '_session_intel', None)
-                if intel is not None:
-                    intel.record_request_failure(
-                        "auth_scan_agent", url, _fc, str(_put_exc))
-                continue
-
-            if resp and resp.status_code in (200, 201, 204):
-                try:
-                    data = resp.json()
-                    data_str = json.dumps(data).lower()
-                    # Check if the server accepted and reflected the privileged field
-                    if "admin" in data_str or "isadmin" in data_str:
-                        findings.append(Finding(
-                            agent=AgentName.AUTH_SCAN,
-                            title=f"Mass Assignment: Privileged Fields Accepted at {endpoint}",
-                            description=(
-                                f"Endpoint {url} accepted privileged fields (role/isAdmin) "
-                                "in the request body and reflected them in the response. "
-                                "Mass assignment vulnerability allows users to escalate privileges."
-                            ),
-                            severity=Severity.CRITICAL,
-                            file_path=url,
-                            cve_id="CWE-915",
-                            mitre_tactic="Privilege Escalation",
-                            mitre_technique="T1548 — Abuse Elevation Control Mechanism",
-                            remediation=(
-                                "Implement field allowlisting on all update endpoints. "
-                                "Explicitly define which fields users are allowed to update. "
-                                "Never bind request body directly to database model."
-                            ),
-                        ))
-                except (json.JSONDecodeError, ValueError):
-                    pass
-
-        except requests.RequestException as e:
-            # Inner try already handles PUT failures explicitly.
-            # This outer handler catches anything else in the block
-            # (JSON inspection, Finding construction).
-            # Logged rather than silently continued to surface future regressions.
-            print(f"[WARN] [auth_scan_agent] Unexpected error in mass_assignment "
-                  f"check for {url} — {e}", file=sys.stderr)
-            continue
 
     return findings
 

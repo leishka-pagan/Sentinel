@@ -100,6 +100,7 @@ def _check_graphql(base: str, session: ScanSession) -> list[Finding]:
                 "POST", url,
                 headers={**HEADERS, "Content-Type": "application/json"},
                 timeout=TIMEOUT,
+                capability="graphql_introspection",   # read-only GraphQL introspection
                 json=INTROSPECTION_CHECK,
             )
 
@@ -144,6 +145,7 @@ def _check_graphql(base: str, session: ScanSession) -> list[Finding]:
                     "POST", url,
                     headers={**HEADERS, "Content-Type": "application/json"},
                     timeout=TIMEOUT,
+                    capability="graphql_introspection",   # read-only GraphQL introspection
                     json=INTROSPECTION_QUERY,
                 )
 

@@ -313,6 +313,7 @@ def _check_login_injection(base: str, session: ScanSession) -> list[Finding]:
                 "POST", url,
                 headers={**HEADERS, "Content-Type": "application/json"},
                 timeout=TIMEOUT,
+                capability="auth_login_probe",   # non-destructive login behaviour probe
                 json={"email": f"test{PROBE_CHAR}@test.com", "password": "test"},
             )
 
