@@ -25,6 +25,13 @@ from .validator import detect_exploit_action, HardStop, _block_and_log_chokepoin
 # ContextVar is safe for concurrent scans: each call context carries its own value.
 _policy_gate_ctx: ContextVar = ContextVar('sentinel_policy_gate', default=None)
 
+# Marks that an approved scan session is active. The orchestrator sets this True
+# alongside the policy gate. When True, a MISSING policy gate is a fail-closed
+# error (the orchestrator must have installed one). When False — the default for
+# isolated unit-level helpers that intentionally run without a scan session —
+# requests may proceed without a gate.
+_scan_active_ctx: ContextVar = ContextVar('sentinel_scan_active', default=False)
+
 
 # ── HTTP method boundary ──────────────────────────────────────────────────────
 #
@@ -50,6 +57,7 @@ SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 POST_CAPABILITIES = frozenset({
     "graphql_introspection",   # api_agent: read-only GraphQL introspection query
     "auth_login_probe",        # injection_agent / probe_agent: non-destructive login & auth-bypass probes
+    "auth_session_login",      # auth_context: real authenticated session login (POST only, never a probe)
 })
 
 
@@ -87,6 +95,90 @@ def enforce_method_boundary(method: str, url: str,
         f"may only issue GET/HEAD/OPTIONS (and capability-gated POST); "
         f"state-changing methods (PUT/PATCH/DELETE) are never sent."
     )
+
+
+# ── TLS verification policy ───────────────────────────────────────────────────
+#
+# Certificate + hostname verification is ON by default. It is disabled ONLY for
+# literal loopback targets, or for hosts an operator explicitly opts in via the
+# SENTINEL_INSECURE_TLS_HOSTS environment variable (a narrow, visible lab
+# exception). A ".local" suffix is NOT trusted automatically. Non-HTTPS URLs
+# return True (the flag is inert without TLS) and never emit a bypass claim.
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_tls_exception_logged: set = set()
+
+
+def _insecure_tls_hosts() -> frozenset:
+    """Operator-approved non-loopback hosts that may skip TLS verification (opt-in)."""
+    import os
+    raw = os.environ.get("SENTINEL_INSECURE_TLS_HOSTS", "")
+    return frozenset(h.strip().lower() for h in raw.split(",") if h.strip())
+
+
+def _log_tls_exception(host: str, reason: str) -> None:
+    """Make every TLS-verification bypass visible (logged once per host+reason)."""
+    key = (host, reason)
+    if key not in _tls_exception_logged:
+        _tls_exception_logged.add(key)
+        print(f"[TLS] Verification DISABLED for host={host} ({reason}). "
+              f"Lab exception only — never against production targets.")
+
+
+def tls_verify_for(url: str) -> bool:
+    """
+    Central TLS decision, used by every request chokepoint.
+
+    Returns True (verify certificate + hostname) unless the target is a literal
+    loopback host or an explicitly opted-in lab host. Non-HTTPS URLs return True
+    (verify is meaningless without TLS) and do not log a bypass.
+    """
+    from urllib.parse import urlparse
+    parsed = urlparse(url)
+    if (parsed.scheme or "").lower() != "https":
+        return True
+    host = (parsed.hostname or "").lower()
+    if host in _LOOPBACK_HOSTS:
+        _log_tls_exception(host, "loopback")
+        return False
+    if host in _insecure_tls_hosts():
+        _log_tls_exception(host, "explicit-lab-allowlist")
+        return False
+    return True
+
+
+# ── Redirect scope policy ─────────────────────────────────────────────────────
+#
+# Default: no redirects. When a caller explicitly opts in (allow_redirects=True),
+# redirects are followed MANUALLY and only when safe: same hostname and no
+# HTTPS->HTTP downgrade. Cross-host / out-of-scope / downgrade redirects are
+# blocked BEFORE the next request is sent, so Authorization and session cookies
+# are never forwarded off-host. A finite hop limit prevents redirect loops.
+
+MAX_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def _redirect_target_ok(from_url: str, location: str) -> tuple[bool, str]:
+    """Return (allowed, reason). Only same-host, non-downgrading redirects pass."""
+    from urllib.parse import urlparse, urljoin
+    src = urlparse(from_url)
+    dst = urlparse(urljoin(from_url, location))
+    src_host = (src.hostname or "").lower()
+    dst_host = (dst.hostname or "").lower()
+    if dst_host and dst_host != src_host:
+        return False, f"cross-host redirect ({src_host or '?'} -> {dst_host}) blocked"
+    if (src.scheme or "").lower() == "https" and (dst.scheme or "").lower() == "http":
+        return False, "HTTPS->HTTP downgrade redirect blocked"
+    return True, "same-host"
+
+
+def _log_blocked_redirect(from_url: str, location: str, reason: str) -> None:
+    """Log a blocked redirect by host only — never the query string or headers."""
+    from urllib.parse import urlparse, urljoin
+    fh = urlparse(from_url).hostname or "?"
+    th = urlparse(urljoin(from_url, location)).hostname or "?"
+    print(f"[REDIRECT] Blocked {fh} -> {th}: {reason}")
 
 
 @dataclass
@@ -240,9 +332,6 @@ def probe_with_evidence(url: str, method: str = "GET",
     # only with an approved capability. Raises HardStop on a blocked method.
     method = enforce_method_boundary(method, url, capability)
 
-    from requests.packages.urllib3.exceptions import InsecureRequestWarning
-    _requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
-
     base_headers = {"User-Agent": "Sentinel-SecurityScanner/1.0"}
     if headers:
         base_headers.update(headers)
@@ -268,24 +357,34 @@ def probe_with_evidence(url: str, method: str = "GET",
             f"Sentinel is a find-only tool."
         )
 
-    # CRITICAL #3: Check policy rate limit before dispatch
+    # Fail closed if an approved scan session is active but no gate was installed.
     _gate = policy_gate if policy_gate is not None else _policy_gate_ctx.get()
+    if _gate is None and _scan_active_ctx.get():
+        artifact = _failed_artifact(req_artifact,
+                                    "PolicyGate missing under approved scan — failing closed")
+        return None, artifact
     if _gate is not None:
         from .policy import policy_check_probe
         if not policy_check_probe(url, method, _gate):
             artifact = _failed_artifact(req_artifact, "Rate limit exceeded")
             return None, artifact
 
+    # Central TLS policy (verify on by default; loopback / opt-in lab only) and
+    # no automatic redirect following — same policy as safe_request.
+    verify = tls_verify_for(url)
     try:
         if method == "GET":
-            resp = _requests.get(url, headers=base_headers, timeout=timeout, verify=False)
+            resp = _requests.get(url, headers=base_headers, timeout=timeout,
+                                 verify=verify, allow_redirects=False)
         elif method == "POST":
             resp = _requests.post(url, json=body, headers=base_headers,
-                                  timeout=timeout, verify=False)
+                                  timeout=timeout, verify=verify, allow_redirects=False)
         elif method == "OPTIONS":
-            resp = _requests.options(url, headers=base_headers, timeout=timeout, verify=False)
+            resp = _requests.options(url, headers=base_headers, timeout=timeout,
+                                     verify=verify, allow_redirects=False)
         else:
-            resp = _requests.head(url, headers=base_headers, timeout=timeout, verify=False)
+            resp = _requests.head(url, headers=base_headers, timeout=timeout,
+                                  verify=verify, allow_redirects=False)
 
         artifact = _build_artifact(req_artifact, resp, auth_sent)
         return resp, artifact
@@ -555,7 +654,9 @@ class FailedResponse:
 
 def safe_request(method: str, url: str, headers: Optional[dict] = None,
                  timeout: int = 10, policy_gate=None,
-                 capability: Optional[str] = None, **kwargs) -> "_requests.Response | FailedResponse":
+                 capability: Optional[str] = None, session=None,
+                 allow_redirects: bool = False,
+                 **kwargs) -> "_requests.Response | FailedResponse":
     """
     Safe HTTP request wrapper for agents.
 
@@ -567,10 +668,19 @@ def safe_request(method: str, url: str, headers: Optional[dict] = None,
         - Never returns None — eliminates per-call-site None guards
         - Failure class classified at catch site from real exception
         - Original exception preserved on FailedResponse.failure_reason
-        - TLS verification disabled for all targets (proxy intercepts TLS on non-lab hosts)
+        - Central method boundary, TLS policy, redirect policy, and rate limiting
+          all enforced here regardless of the transport passed in
+        - TLS verified by default; disabled only for loopback / opted-in lab hosts
         - System proxy bypassed via proxies={} for direct scan-target connections
+        - Optional `session` transport (requests.Session) preserves cookies for
+          authenticated scans WITHOUT bypassing any control
         - Always sets User-Agent
-        - Single place for future audit logging and rate limiting
+
+    Redirects:
+        Default is no redirects. Pass allow_redirects=True to follow ONLY
+        same-host, non-downgrading redirects (handled manually, budget-counted,
+        hop-limited). Cross-host / downgrade redirects are blocked before dispatch,
+        so credentials are never forwarded off-host.
 
     Migration from old guards:
         Old:  if resp is None: continue          ← still works (FailedResponse is falsy)
@@ -586,30 +696,19 @@ def safe_request(method: str, url: str, headers: Optional[dict] = None,
     # Central method boundary FIRST — fail closed before any network I/O, TLS, or
     # payload inspection. Blocks PUT/PATCH/DELETE unconditionally and POST unless
     # an approved capability is supplied. Raises HardStop on a blocked method.
+    # Runs regardless of `session`, so an authenticated transport cannot bypass it.
     method = enforce_method_boundary(method, url, capability)
-
-    from urllib.parse import urlparse
-    from requests.packages.urllib3.exceptions import InsecureRequestWarning
 
     base_headers = {"User-Agent": "Sentinel-SecurityScanner/1.0"}
     if headers:
         base_headers.update(headers)
 
-    # Only disable TLS verification for known local/lab targets
-    parsed = urlparse(url)
-    is_lab = parsed.hostname in ("localhost", "127.0.0.1", "::1") or \
-             (parsed.hostname or "").endswith(".local")
-    verify = False if is_lab else True
-    if is_lab:
-        _requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
-
-    # CRITICAL #2: Detect exploit-shaped payloads and block
+    # Exploit-shaped payload detector.
     body_str = None
     if "json" in kwargs:
         body_str = json.dumps(kwargs.get("json"))
     elif "data" in kwargs:
         body_str = str(kwargs.get("data"))
-    
     exploit_action = detect_exploit_action(method, url, body_str)
     if exploit_action:
         _block_and_log_chokepoint(
@@ -622,32 +721,65 @@ def safe_request(method: str, url: str, headers: Optional[dict] = None,
             f"Sentinel is a find-only tool."
         )
 
-    # CRITICAL #3: Check policy rate limit before dispatch
+    # Resolve the policy gate. Fail closed if an approved scan session is active
+    # but no gate was installed (a wiring regression must not silently un-throttle).
     _gate = policy_gate if policy_gate is not None else _policy_gate_ctx.get()
-    if _gate is not None:
-        from .policy import policy_check_probe
-        if not policy_check_probe(url, method, _gate):
-            return FailedResponse(
-                failure_class="rate_limit",
-                failure_reason="Rate limit exceeded"
-            )
-
-    try:
-        return _requests.request(
-            method, url,   # already normalized + validated by enforce_method_boundary
-            headers=base_headers,
-            timeout=timeout,
-            verify=verify,
-            allow_redirects=kwargs.pop("allow_redirects", False),
-            proxies={"http": "", "https": ""},  # bypass system proxy for scan targets
-            **kwargs,
-        )
-    except Exception as e:
-        reason = str(e)
+    if _gate is None and _scan_active_ctx.get():
         return FailedResponse(
-            failure_class=classify_failure(reason),
-            failure_reason=reason,
+            failure_class="policy_missing",
+            failure_reason="Approved scan session active but no PolicyGate installed — failing closed.",
         )
+
+    transport = session if session is not None else _requests
+    current_url = url
+    hops = 0
+    while True:
+        # Every request — the initial one and each followed redirect — consumes budget.
+        if _gate is not None:
+            from .policy import policy_check_probe
+            if not policy_check_probe(current_url, method, _gate):
+                return FailedResponse(failure_class="rate_limit",
+                                      failure_reason="Rate limit exceeded")
+
+        verify = tls_verify_for(current_url)
+        try:
+            resp = transport.request(
+                method, current_url,   # normalized + validated by enforce_method_boundary
+                headers=base_headers,
+                timeout=timeout,
+                verify=verify,
+                allow_redirects=False,   # redirects handled manually and safely below
+                proxies={"http": "", "https": ""},  # bypass system proxy for scan targets
+                **kwargs,
+            )
+        except Exception as e:
+            reason = str(e)
+            return FailedResponse(failure_class=classify_failure(reason), failure_reason=reason)
+
+        # No redirect following unless the caller explicitly opted in.
+        if not allow_redirects or getattr(resp, "status_code", 0) not in _REDIRECT_STATUSES:
+            return resp
+        location = resp.headers.get("Location") if getattr(resp, "headers", None) else None
+        if not location:
+            return resp
+
+        ok, reason = _redirect_target_ok(current_url, location)
+        if not ok:
+            _log_blocked_redirect(current_url, location, reason)
+            return FailedResponse(failure_class="blocked_redirect", failure_reason=reason)
+
+        hops += 1
+        if hops > MAX_REDIRECTS:
+            return FailedResponse(failure_class="redirect_limit",
+                                  failure_reason=f"Exceeded {MAX_REDIRECTS} redirects")
+
+        from urllib.parse import urljoin
+        current_url = urljoin(current_url, location)
+        # 301/302/303 demote the follow-up to a bodiless GET (standard browser behaviour).
+        if resp.status_code in (301, 302, 303):
+            method = "GET"
+            kwargs.pop("json", None)
+            kwargs.pop("data", None)
 
 
 # For type hints

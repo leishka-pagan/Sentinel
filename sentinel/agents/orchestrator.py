@@ -64,7 +64,7 @@ def run_orchestrator(session: ScanSession, source_path: Optional[str] = None) ->
 
     # Initialize policy gate for request budgeting and rate limiting (CRITICAL #3)
     from sentinel.core.policy import get_policy, PolicyProfile
-    from sentinel.core.evidence import _policy_gate_ctx
+    from sentinel.core.evidence import _policy_gate_ctx, _scan_active_ctx
     mode_to_profile = {
         "PASSIVE": PolicyProfile.PASSIVE,
         "CODE": PolicyProfile.PASSIVE,
@@ -74,6 +74,9 @@ def run_orchestrator(session: ScanSession, source_path: Optional[str] = None) ->
     policy_profile = mode_to_profile.get(session.mode.value, PolicyProfile.PROBE)
     session._policy_gate = get_policy(policy_profile)
     _ctx_token = _policy_gate_ctx.set(session._policy_gate)
+    # Mark an approved scan as active so the request chokepoints fail closed if
+    # the gate is ever missing (see safe_request / probe_with_evidence).
+    _scan_token = _scan_active_ctx.set(True)
     print(f"[ORCHESTRATOR] Policy gate initialized: {policy_profile.value} profile")
 
     try:
@@ -253,6 +256,7 @@ def run_orchestrator(session: ScanSession, source_path: Optional[str] = None) ->
 
     finally:
         _policy_gate_ctx.reset(_ctx_token)
+        _scan_active_ctx.reset(_scan_token)
 
 
 def _detect_wordpress(base_url: str) -> bool:

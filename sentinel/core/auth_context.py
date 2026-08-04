@@ -25,10 +25,10 @@ import base64
 import requests
 from typing import Optional
 from datetime import datetime, timezone
-from urllib.parse import urlparse
-from requests.packages.urllib3.exceptions import InsecureRequestWarning
-# TLS verification is disabled only for known lab targets (localhost/127.0.0.1)
-# This is intentional for local test environments — not a global default
+from .evidence import safe_request
+# All AuthContext network traffic is routed through safe_request so the method
+# boundary, TLS policy, redirect policy, and PolicyGate apply uniformly. TLS
+# verification is decided centrally (tls_verify_for) — never here.
 
 HEADERS = {"User-Agent": "Sentinel-SecurityScanner/1.0"}
 
@@ -47,7 +47,9 @@ class AuthContext:
         self.user_role:    Optional[str] = None
         self.auth_headers: dict = {}
         self._session = requests.Session()
-        self._session.verify = True  # Default: verify TLS. Overridden to False for lab targets in login().
+        # Secure default. Per-request TLS is decided centrally by safe_request
+        # (tls_verify_for): verified by default, disabled only for loopback / opt-in lab.
+        self._session.verify = True
         self._session.headers.update(HEADERS)
 
     def login(self, target_url: str, email: str, password: str) -> tuple[bool, list[dict]]:
@@ -64,13 +66,6 @@ class AuthContext:
         base = target_url.rstrip("/")
         findings = []
 
-        # Gate TLS verification on actual target hostname — not a comment.
-        parsed = urlparse(base if "://" in base else f"http://{base}")
-        is_lab = parsed.hostname in ("localhost", "127.0.0.1", "::1")
-        self._session.verify = not is_lab
-        if is_lab:
-            requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
-
         # Try common login endpoints
         login_endpoints = [
             "/rest/user/login",
@@ -83,14 +78,16 @@ class AuthContext:
         for endpoint in login_endpoints:
             url = base + endpoint
             try:
-                resp = self._session.post(
-                    url,
+                resp = safe_request(
+                    "POST", url,
+                    session=self._session,
+                    capability="auth_session_login",
                     json={"email": email, "password": password},
                     headers={**HEADERS, "Content-Type": "application/json"},
                     timeout=10,
                 )
 
-                if resp.status_code in (200, 201):
+                if resp and resp.status_code in (200, 201):
                     # Try to extract JWT from response
                     token = self._extract_jwt(resp)
                     if token:
@@ -130,22 +127,29 @@ class AuthContext:
         return False, findings
 
     def get(self, url: str, **kwargs) -> Optional[requests.Response]:
-        """Authenticated GET request."""
-        if not self.logged_in:
-            return None
-        try:
-            return self._session.get(url, timeout=10, **kwargs)
-        except requests.RequestException:
-            return None
+        """Authenticated GET — routed through the shared request boundary.
 
-    def post(self, url: str, **kwargs) -> Optional[requests.Response]:
-        """Authenticated POST request."""
+        Preserves the authenticated session (cookies + Authorization header) by
+        passing self._session as the transport. safe_request still enforces the
+        method boundary, TLS policy, redirect policy, and PolicyGate, and returns
+        a FailedResponse (with a centralized failure_class) on any network error.
+        """
         if not self.logged_in:
             return None
-        try:
-            return self._session.post(url, timeout=10, **kwargs)
-        except requests.RequestException:
+        return safe_request("GET", url, session=self._session, timeout=10, **kwargs)
+
+    def post(self, url: str, capability: Optional[str] = None,
+             **kwargs) -> Optional[requests.Response]:
+        """Authenticated POST — routed through the shared request boundary.
+
+        Fails closed: POST requires an explicit approved capability, so a bare
+        post() cannot issue a state-changing write. The authenticated session is
+        preserved via the transport.
+        """
+        if not self.logged_in:
             return None
+        return safe_request("POST", url, session=self._session,
+                            capability=capability, timeout=10, **kwargs)
 
     def _extract_jwt(self, resp: requests.Response) -> Optional[str]:
         """Extract JWT from response body or headers."""
